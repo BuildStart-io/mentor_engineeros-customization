@@ -179,38 +179,81 @@ serve(async (req) => {
     // Get list of tracked FAQ IDs
     const trackedFaqIds = faqs.filter(f => f.is_tracked).map(f => f.id);
 
-    // Fetch upcoming booked detailing dates
-    const { data: openOrders } = await supabase
-      .from("orders")
-      .select("custom_fields, created_at")
-      .eq("user_id", userId)
-      .not("status", "eq", "cancelled")
-      .not("status", "eq", "delivered")
-      .not("status", "eq", "finished");
-    
-    const bookedDates = (openOrders || [])
+    // Helper to safely normalize dates to strict YYYY-MM-DD (avoiding US MM/DD misparsing & UTC timezone shifts)
+    function normalizeDateToYMD(raw: any): string | null {
+      if (!raw) return null;
+      const s = String(raw).trim();
+      const isoMatch = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (isoMatch) return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+      // Handle Sri Lankan DD/MM/YYYY or DD-MM-YYYY
+      const dmyMatch = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+      if (dmyMatch) {
+        const dd = dmyMatch[1].padStart(2, "0");
+        const mm = dmyMatch[2].padStart(2, "0");
+        return `${dmyMatch[3]}-${mm}-${dd}`;
+      }
+      try {
+        const parsed = new Date(s);
+        if (!isNaN(parsed.getTime())) {
+          return new Intl.DateTimeFormat("en-CA", {
+            timeZone: "Asia/Colombo",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+          }).format(parsed);
+        }
+      } catch { /* ignore */ }
+      return null;
+    }
+
+    // Fetch upcoming booked detailing dates + manually blocked dates + latest approved quotation for this customer
+    const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const [{ data: openOrders }, { data: blockedRows }, { data: approvedQuote }] = await Promise.all([
+      supabase
+        .from("orders")
+        .select("custom_fields, created_at")
+        .eq("user_id", userId)
+        .not("status", "eq", "cancelled"),
+      supabase
+        .from("blocked_dates")
+        .select("blocked_date")
+        .eq("user_id", userId),
+      supabase
+        .from("quotation_requests")
+        .select("*")
+        .eq("user_id", userId)
+        .eq("phone_number", phoneNumber)
+        .eq("status", "quote_sent")
+        .gte("updated_at", sevenDaysAgo)
+        .order("updated_at", { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+    ]);
+
+    const orderBookedDates = (openOrders || [])
       .filter(o => {
         const cf = o.custom_fields as Record<string, any>;
         const category = (cf?.service_category || "").toLowerCase();
-        return category === "detailing" || category === "detailing & polish" || (Array.isArray(cf?.add_ons) && cf.add_ons.some(a => (a as string).toLowerCase().includes("detail")));
+        const pkg = (cf?.service_package || "").toLowerCase();
+        return (
+          category.includes("detail") ||
+          category.includes("polish") ||
+          pkg.includes("detail") ||
+          pkg.includes("polish") ||
+          (Array.isArray(cf?.add_ons) && cf.add_ons.some(a => String(a).toLowerCase().includes("detail")))
+        );
       })
       .map(o => {
         const cf = o.custom_fields as Record<string, any>;
-        let bDate = cf?.booking_date;
-        if (bDate) {
-          // Attempt to normalize dates from db (e.g. September 24th, 24/09/2026) to YYYY-MM-DD
-          try {
-            const parsed = new Date(bDate);
-            if (!isNaN(parsed.getTime())) {
-              bDate = parsed.toISOString().split('T')[0];
-            }
-          } catch (e) {
-            // keep as is
-          }
-        }
-        return bDate || (o.created_at ? o.created_at.split('T')[0] : null);
+        return normalizeDateToYMD(cf?.booking_date) || normalizeDateToYMD(o.created_at);
       })
-      .filter(Boolean);
+      .filter(Boolean) as string[];
+
+    const manualBlockedDates = (blockedRows || [])
+      .map((r: any) => normalizeDateToYMD(r.blocked_date))
+      .filter(Boolean) as string[];
+
+    const bookedDates = Array.from(new Set([...orderBookedDates, ...manualBlockedDates]));
 
     // Calculate Holidays (5 years: 2025-2029)
     const poyaDays = [
@@ -786,6 +829,44 @@ Do NOT list engine oil brands until customer confirms.
 5. NO TECHNICAL CONSULTING / REPAIR ADVICE (Core Rule 2.3 & E-07):
 - Do NOT diagnose vehicle faults, troubleshoot noises, or give technical repair advice. Collect details, inform customer team will review, and trigger <CUSTOMER_ISSUE_JSON>.
 
+${approvedQuote ? `
+===================================================================
+APPROVED QUOTATION ALREADY SENT TO THIS CUSTOMER (HIGHEST PRIORITY):
+===================================================================
+Quote Code: ${approvedQuote.quote_code}
+Service Type: ${approvedQuote.service_type}
+Vehicle Model: ${approvedQuote.vehicle_model || "Not specified"} ${approvedQuote.vehicle_year ? `(${approvedQuote.vehicle_year})` : ""}
+Approved Total Price: LKR ${approvedQuote.pricing_data?.total_price || 0}
+
+RULES FOR THIS CUSTOMER:
+- DO NOT re-quote prices or create another <QUOTE_REQUEST_JSON> for this same request!
+- If service_type is "interior_detailing" or "cut_and_polish" and the customer wants to proceed/book:
+  -> IMMEDIATELY present the 3 available dates above (strictly 08:30 AM drop-off, 1 vehicle/day, 1 to 1.5 days completion) and ask for their preferred date (Option 1, 2, or 3), Full Name, and Vehicle Registration Number.
+  -> Use the exact Approved Total Price (LKR ${approvedQuote.pricing_data?.total_price || 0}) in the Order Summary and <ORDER_JSON>!
+  -> Note: Do NOT book after 6:30 PM; follow the After-Hours rule if after 6:30 PM.
+- If service_type is "full_service" and the customer wants to proceed:
+  -> Inform them Full Service is a walk-in service (Mon-Sun 8:30 AM - 6:00 PM, closed Tuesdays & Poya), share location (https://maps.app.goo.gl/JL8iiGFApYbRkBFX6), and do NOT output <ORDER_JSON>.
+` : `
+===================================================================
+ADMIN-APPROVAL INTAKE MODE (HIGHEST PRIORITY - NEVER AUTO-QUOTE):
+===================================================================
+Mentor Engineers requires ALL quotations (Full Service, Interior Detailing, Cut & Polish, Mechanical Repairs) to be reviewed and priced by the workshop admin in the Dashboard BEFORE sending prices to the customer!
+
+CRITICAL RULES:
+1. NEVER calculate, guess, or send final prices on your own!
+2. Collect ONLY the required intake info politely (1 short message at a time):
+   - For FULL SERVICE: Ask for (1) Vehicle Model & Year, and (2) Preferred Engine Oil Brand & Viscosity (e.g. Toyota 0W-20 / Mobil 5W-30).
+   - For INTERIOR DETAILING or CUT & POLISH: Ask for (1) Vehicle Model (and confirm whether Interior Detailing or Cut & Polish).
+   - For MECHANICAL REPAIRS: Ask for (1) Vehicle Model and (2) Brief description of the issue/symptom. (Do NOT diagnose or give repair advice!)
+3. AS SOON AS you have the required intake details:
+   - Politely inform the customer (in their language - English or pure Sinhala):
+     • English: "Thank you Sir / Madam! We have noted your details for your [Vehicle Model]. Our team is preparing your exact quotation and will send it to you shortly. 🙏"
+     • Sinhala: "ස්තූතියි සර් / මැඩම්! ඔබගේ [Vehicle Model] රථයේ විස්තර අප සටහන් කර ගත්තා. අපගේ කණ්ඩායම නිවැරදි මිල ගණන් පරීක්ෂා කර ඉක්මනින්ම ඔබට එවනු ඇත. 🙏"
+   - AND append the invisible tag ONCE at the very end of your message:
+     <QUOTE_REQUEST_JSON>{"service_type":"full_service|interior_detailing|cut_and_polish|mechanical","vehicle_model":"...","vehicle_year":"...","oil_brand":"...","oil_viscosity":"...","issue_summary":"...","customer_name":"..."}</QUOTE_REQUEST_JSON>
+   - NEVER output <ORDER_JSON> before the admin has sent an approved quotation!
+`}
+
 6. ORDER CREATION (DETAILING ONLY):
 - DO NOT output <ORDER_JSON> when presenting summary!
 - Output <ORDER_JSON> ONLY AFTER the customer explicitly confirms the booking (e.g. "Yes", "Confirm", "ඔව්", "හරි").
@@ -821,6 +902,7 @@ CRITICAL: NEVER write "Bank: Not configured" or "Digital Wallet: Not configured"
     // ------------------------------------------------------------------
     const aiGenerateUrl = Deno.env.get("AI_GENERATE_URL");
     const botApiKey = Deno.env.get("BOT_API_KEY");
+    const openRouterApiKey = Deno.env.get("OPENROUTER_API_KEY");
     const MODEL = "google/gemini-3-flash-preview";
     const MAX_TOKENS = 800;
 
@@ -843,6 +925,23 @@ CRITICAL: NEVER write "Bank: Not configured" or "Digital Wallet: Not configured"
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ model: MODEL, messages, max_tokens: MAX_TOKENS }),
+      });
+    }
+
+    // Automatic fallback to OpenRouter if Lovable credits are exhausted (402) or upstream fails (502/503)
+    if (!aiResponse.ok && (aiResponse.status === 402 || aiResponse.status === 502 || aiResponse.status === 503) && openRouterApiKey) {
+      console.warn(`Primary AI gateway returned ${aiResponse.status}; falling back to OpenRouter...`);
+      aiResponse = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${openRouterApiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          models: ["google/gemini-2.5-flash", "google/gemini-2.5-flash-lite"],
+          messages,
+          max_tokens: MAX_TOKENS,
+        }),
       });
     }
 
@@ -900,6 +999,9 @@ CRITICAL: NEVER write "Bank: Not configured" or "Digital Wallet: Not configured"
 
     // Check if the AI response contains order JSON
     let orderCreated = false;
+    let createdBookingRef: string | null = null;
+    let bookingConflictRejected = false;
+    let rejectedConflictDate: string | null = null;
     const orderJsonMatches = [...responseText.matchAll(/<ORDER_JSON>([\s\S]*?)<\/ORDER_JSON>/g)];
 
     // Check if the current turn is merely asking the customer for confirmation
@@ -978,14 +1080,8 @@ CRITICAL: NEVER write "Bank: Not configured" or "Digital Wallet: Not configured"
             if (vNum) customFields.vehicle_number = vNum;
             if (vModel) customFields.vehicle_model = vModel;
             if (bDate) {
-              try {
-                const parsed = new Date(bDate);
-                if (!isNaN(parsed.getTime())) {
-                  bDate = parsed.toISOString().split('T')[0];
-                }
-              } catch (e) {
-                // Ignore parse errors, keep original string
-              }
+              const normalizedBDate = normalizeDateToYMD(bDate);
+              bDate = normalizedBDate || String(bDate).trim();
               customFields.booking_date = bDate;
             }
             if (bTime) customFields.booking_time = bTime;
@@ -1016,40 +1112,21 @@ CRITICAL: NEVER write "Bank: Not configured" or "Digital Wallet: Not configured"
               continue;
             }
 
-            // Core Business Rule: Strictly MAX 1 vehicle per day for Detailing!
-            // Check if this date already has an active Detailing booking
-            if (serviceCategory === "detailing" && bDate) {
-              const { data: existingBookings, error: checkError } = await supabase
-                .from("orders")
-                .select("id, custom_fields")
-                .eq("user_id", userId)
-                .not("status", "eq", "cancelled");
-
-              if (!checkError && existingBookings && existingBookings.length > 0) {
-                const isDateAlreadyBooked = existingBookings.some((o: any) => {
-                  const cf = o.custom_fields as Record<string, any>;
-                  const cat = (cf?.service_category || "").toLowerCase();
-                  if (cat !== "detailing") return false;
-                  let existingDate = cf?.booking_date;
-                  if (existingDate) {
-                    try {
-                      const p = new Date(existingDate);
-                      if (!isNaN(p.getTime())) existingDate = p.toISOString().split("T")[0];
-                    } catch {}
-                  }
-                  return existingDate === bDate;
-                });
-
-                if (isDateAlreadyBooked) {
-                  console.warn(`[BOOKING CONFLICT BLOCKED] Detailing on ${bDate} is already booked. Rejecting duplicate booking.`);
-                  continue; // Block inserting duplicate order
-                }
-              }
+            // Core Business Rule: Strictly MAX 1 vehicle per day for Detailing + Tuesday/Poya/Bridge/Blocked check!
+            const isValidYMD = typeof bDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(bDate);
+            if (!isValidYMD || !isDateAvailable(bDate, bookedDates)) {
+              console.warn(`[BOOKING CONFLICT BLOCKED] Invalid or unavailable detailing date: ${bDate}`);
+              bookingConflictRejected = true;
+              rejectedConflictDate = bDate || "requested date";
+              continue;
             }
 
             // Force 8:30 AM default for detailing
             bTime = "08:30 AM";
-            if (bDate) customFields.booking_time = bTime; // Also update the custom field immediately
+            customFields.booking_time = bTime;
+            if (approvedQuote?.id) {
+              customFields.quote_code = approvedQuote.quote_code;
+            }
 
             if (orderData.engine_oil) customFields.engine_oil = orderData.engine_oil;
             if (orderData.add_ons) customFields.add_ons = orderData.add_ons;
@@ -1125,9 +1202,23 @@ CRITICAL: NEVER write "Bank: Not configured" or "Digital Wallet: Not configured"
 
             if (orderError) {
               console.error("Error saving order:", orderError);
+              if (orderError.code === "23505") {
+                console.warn(`[DB UNIQUE LOCK] Detailing slot on ${bDate} already booked (23505).`);
+                bookingConflictRejected = true;
+                rejectedConflictDate = bDate;
+              }
             } else {
               console.log("Order saved successfully:", orderResult.id);
               orderCreated = true;
+              createdBookingRef = `BK-${orderResult.id.substring(0, 6).toUpperCase()}`;
+
+              // Mark approved quotation as booked if linked
+              if (approvedQuote?.id) {
+                await supabase
+                  .from("quotation_requests")
+                  .update({ status: "booked" })
+                  .eq("id", approvedQuote.id);
+              }
 
               // Send order notification to owner
               try {
@@ -1190,6 +1281,91 @@ CRITICAL: NEVER write "Bank: Not configured" or "Digital Wallet: Not configured"
       }
     }
   }
+
+    // Handle Dashboard Option B Quotation Requests (<QUOTE_REQUEST_JSON>)
+    const quoteJsonMatches = [...responseText.matchAll(/<QUOTE_REQUEST_JSON>([\s\S]*?)<\/QUOTE_REQUEST_JSON>/g)];
+    for (const qMatch of quoteJsonMatches) {
+      try {
+        const qData = JSON.parse(qMatch[1]);
+        const validTypes = ["interior_detailing", "cut_and_polish", "full_service", "mechanical", "other"];
+        const serviceType = validTypes.includes(qData.service_type) ? qData.service_type : "other";
+        const quoteCode = `Q-${Math.floor(1000 + Math.random() * 9000)}`;
+
+        const { data: createdQuote, error: qErr } = await supabase
+          .from("quotation_requests")
+          .insert({
+            user_id: userId,
+            quote_code: quoteCode,
+            phone_number: phoneNumber,
+            customer_name: (qData.customer_name && qData.customer_name !== "Customer" ? qData.customer_name : senderName) || "Customer",
+            service_type: serviceType,
+            vehicle_model: qData.vehicle_model || null,
+            vehicle_year: qData.vehicle_year || null,
+            oil_brand: qData.oil_brand || null,
+            oil_viscosity: qData.oil_viscosity || null,
+            issue_summary: qData.issue_summary || null,
+            status: "pending_approval",
+          })
+          .select()
+          .single();
+
+        if (qErr) {
+          console.error("Error saving quotation_request:", qErr);
+        } else {
+          console.log(`Quotation request ${createdQuote.quote_code} created for ${phoneNumber}`);
+          // Alert owner that a new quote is waiting in Dashboard -> Pending Quotes
+          try {
+            const { data: notifSettings } = await supabase
+              .from("settings")
+              .select("value")
+              .eq("key", "order_notifications")
+              .eq("user_id", userId)
+              .maybeSingle();
+
+            const ownerPhone = notifSettings?.value?.phone;
+            if (ownerPhone) {
+              let sendApiKey = sessionApiKey || null;
+              if (!sendApiKey) {
+                const { data: sessionData } = await supabase
+                  .from("user_wsender_sessions")
+                  .select("session_api_key")
+                  .eq("user_id", userId)
+                  .limit(1)
+                  .maybeSingle();
+                sendApiKey = sessionData?.session_api_key || null;
+              }
+
+              const svcLabel: Record<string, string> = {
+                interior_detailing: "Interior Detailing",
+                cut_and_polish: "Cut & Polish",
+                full_service: "Full Service Package",
+                mechanical: "Mechanical Repair",
+                other: "Workshop Inquiry",
+              };
+
+              const ownerAlert = `🔔 NEW QUOTE REQUEST (${createdQuote.quote_code})\n👤 Customer: ${createdQuote.customer_name} (${phoneNumber})\n🛠️ Service: ${svcLabel[serviceType] || serviceType}\n🚗 Vehicle: ${createdQuote.vehicle_model || "Not specified"}${createdQuote.vehicle_year ? ` (${createdQuote.vehicle_year})` : ""}${createdQuote.oil_brand || createdQuote.oil_viscosity ? `\n🛢️ Oil: ${[createdQuote.oil_brand, createdQuote.oil_viscosity].filter(Boolean).join(" ")}` : ""}${createdQuote.issue_summary ? `\n📝 Issue: ${createdQuote.issue_summary}` : ""}\n\n👉 Please open Dashboard → Pending Quotes to approve & send the quotation.`;
+
+              await fetch(`${supabaseUrl}/functions/v1/send-whatsapp-mentor-engineeros`, {
+                method: "POST",
+                headers: {
+                  Authorization: `Bearer ${supabaseServiceKey}`,
+                  "Content-Type": "application/json",
+                },
+                body: JSON.stringify({
+                  to: ownerPhone,
+                  message: ownerAlert,
+                  sessionApiKey: sendApiKey,
+                }),
+              });
+            }
+          } catch (alertErr) {
+            console.error("Failed to send pending quote alert to owner:", alertErr);
+          }
+        }
+      } catch (qParseErr) {
+        console.error("Error parsing QUOTE_REQUEST_JSON:", qParseErr);
+      }
+    }
 
     // Handle Customer Issue Escalations (PDF Section 6, Core Rules 2.1, 2.2, E-12)
     const issueJsonMatches = [...responseText.matchAll(/<CUSTOMER_ISSUE_JSON>([\s\S]*?)<\/CUSTOMER_ISSUE_JSON>/g)];
@@ -1324,12 +1500,14 @@ CRITICAL: NEVER write "Bank: Not configured" or "Digital Wallet: Not configured"
     let cleanResponse = responseText;
     // Remove complete tagged blocks WITH their content first
     cleanResponse = cleanResponse.replace(/<ORDER_JSON>[\s\S]*?<\/ORDER_JSON>/g, "");
+    cleanResponse = cleanResponse.replace(/<QUOTE_REQUEST_JSON>[\s\S]*?<\/QUOTE_REQUEST_JSON>/g, "");
     cleanResponse = cleanResponse.replace(/<CUSTOMER_ISSUE_JSON>[\s\S]*?<\/CUSTOMER_ISSUE_JSON>/g, "");
     cleanResponse = cleanResponse.replace(/<IMAGE_URL>[\s\S]*?<\/IMAGE_URL>/g, "");
     cleanResponse = cleanResponse.replace(/<VIDEO_URL>[\s\S]*?<\/VIDEO_URL>/g, "");
     cleanResponse = cleanResponse.replace(/<USED_FAQS>[\s\S]*?<\/USED_FAQS>/g, "");
     // Remove truncated/incomplete tags and everything after them
     cleanResponse = cleanResponse.replace(/<ORDER_JSON>[\s\S]*/g, "");
+    cleanResponse = cleanResponse.replace(/<QUOTE_REQUEST_JSON>[\s\S]*/g, "");
     cleanResponse = cleanResponse.replace(/<CUSTOMER_ISSUE_JSON>[\s\S]*/g, "");
     cleanResponse = cleanResponse.replace(/<IMAGE_URL>[\s\S]*/g, "");
     cleanResponse = cleanResponse.replace(/<VIDEO_URL>[\s\S]*/g, "");
@@ -1354,6 +1532,16 @@ CRITICAL: NEVER write "Bank: Not configured" or "Digital Wallet: Not configured"
     cleanResponse = cleanResponse.replace(/\[FAQ_ID:[^\]]*\]/g, "");
     // Clean up leftover whitespace
     cleanResponse = cleanResponse.replace(/\n{3,}/g, "\n\n").trim();
+
+    // Sync AI-generated fake BK-XXXX with real DB booking reference when order succeeded
+    if (orderCreated && createdBookingRef) {
+      cleanResponse = cleanResponse.replace(/\bBK-\d{4,6}\b/g, createdBookingRef);
+    }
+
+    // CRITICAL: If booking was rejected due to date conflict/unavailable slot, NEVER send a false confirmation!
+    if (bookingConflictRejected && !orderCreated) {
+      cleanResponse = `Sorry Sir / Madam! 🙏 The date (${rejectedConflictDate}) is not available because we accept strictly ONE detailing vehicle per day (closed Tuesdays & Poya days).\n\nOur next 3 available dates are:\n${formatted3Dates.map((d, i) => `🔹 Option ${i + 1}: ${d}`).join("\n")}\n\nDrop-off is strictly at 08:30 AM. Please reply with Option 1, 2, or 3 to confirm your booking. 🚗✨`;
+    }
 
     // Log AI usage independently of conversations
     await supabase.from("ai_usage_logs").insert({

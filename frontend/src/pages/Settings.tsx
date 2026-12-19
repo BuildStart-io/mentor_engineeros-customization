@@ -14,6 +14,7 @@ import { useToast } from "@/hooks/use-toast";
 import { Loader2, Save, MessageSquare, CreditCard, Copy, Check, Smartphone, RefreshCw, Wifi, WifiOff, Plus, Trash2, ArrowUp, ArrowDown, GripVertical, Clock, Lock } from "lucide-react";
 import WelcomeMediaUpload from "@/components/settings/WelcomeMediaUpload";
 import StaffManager from "@/components/settings/StaffManager";
+import WorkshopFiltersAndTemplates from "@/components/settings/WorkshopFiltersAndTemplates";
 import { useStaffAccess } from "@/hooks/useStaffAccess";
 import { useEffectivePlan } from "@/hooks/useEffectivePlan";
 
@@ -689,6 +690,7 @@ export default function Settings() {
           <TabsList className="w-full sm:w-auto">
             <TabsTrigger value="whatsapp" className="flex-1 sm:flex-initial">WhatsApp</TabsTrigger>
             <TabsTrigger value="chatbot" className="flex-1 sm:flex-initial">Chatbot</TabsTrigger>
+            <TabsTrigger value="filters" className="flex-1 sm:flex-initial">Filters & Templates</TabsTrigger>
             <TabsTrigger value="payment" className="flex-1 sm:flex-initial">Payment</TabsTrigger>
             <TabsTrigger value="delivery" className="flex-1 sm:flex-initial">Delivery</TabsTrigger>
             <TabsTrigger value="staff" className="flex-1 sm:flex-initial">Staff</TabsTrigger>
@@ -1385,6 +1387,10 @@ export default function Settings() {
 
           <TabsContent value="staff" className="space-y-6">
             <StaffManager />
+          </TabsContent>
+
+          <TabsContent value="filters" className="space-y-6">
+            <WorkshopFiltersAndTemplates />
           </TabsContent>
 
         </Tabs>

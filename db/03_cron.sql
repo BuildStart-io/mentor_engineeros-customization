@@ -37,5 +37,18 @@ SELECT cron.schedule(
   $$
 );
 
+-- Pre-booking Kind Reminder (2 days before up to booking date, daily 9:00 AM SLT = 03:30 UTC).
+SELECT cron.schedule(
+  'send-booking-reminders-mentor-engineeros',
+  '30 3 * * *',
+  $$
+  SELECT net.http_post(
+    url     := '<FUNCTIONS_URL>/send-booking-reminders-mentor-engineeros',
+    headers := '{"Content-Type":"application/json","Authorization":"Bearer <SERVICE_ROLE_KEY>"}'::jsonb,
+    body    := '{}'::jsonb
+  );
+  $$
+);
+
 -- Inspect:  SELECT jobid, jobname, schedule FROM cron.job;
 -- Remove:   SELECT cron.unschedule('drain-message-queue');

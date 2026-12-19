@@ -163,37 +163,57 @@ async function processMessage(
     (body?.data?.messages?.messageBody === undefined && body?.data?.messages?.message?.conversation === undefined && !isVoice && !messageText);
 
   // Duplicate protection (E-09): prevent processing identical message received within 5 seconds
-  const fiveSecAgo = new Date(Date.now() - 5000).toISOString();
-  const { data: recentDup } = await supabase
-    .from("conversations")
-    .select("id")
-    .eq("user_id", userId)
-    .eq("phone_number", phoneNumber)
-    .eq("direction", "inbound")
-    .eq("message", messageText || "")
-    .gte("created_at", fiveSecAgo)
-    .limit(1);
+  // Only apply on first attempt (msg.attempts === 0) so retries after transient errors don't silently drop!
+  const isRetry = (msg.attempts || 0) > 0;
+  if (!isRetry && !isVoice) {
+    const fiveSecAgo = new Date(Date.now() - 5000).toISOString();
+    const { data: recentDup } = await supabase
+      .from("conversations")
+      .select("id")
+      .eq("user_id", userId)
+      .eq("phone_number", phoneNumber)
+      .eq("direction", "inbound")
+      .eq("message", messageText || "")
+      .gte("created_at", fiveSecAgo)
+      .limit(1);
 
-  if (recentDup && recentDup.length > 0 && !isVoice) {
-    console.log(`[${corrId}] Duplicate inbound message detected from ${phoneNumber}, skipping`);
-    return;
+    if (recentDup && recentDup.length > 0) {
+      console.log(`[${corrId}] Duplicate inbound message detected from ${phoneNumber}, skipping`);
+      return;
+    }
   }
 
-  // 1. Store the incoming message in conversations
+  // 1. Store the incoming message in conversations (skip re-inserting if this is a retry and already stored)
   mark("store_inbound_start");
-  const { data: inboundMsg, error: insertError } = await supabase.from("conversations").insert({
-    phone_number: phoneNumber,
-    message: isVoice ? "🎤 [Voice Note: Transcribing...]" : messageText,
-    direction: "inbound",
-    message_type: messageType,
-    metadata: { senderName, event: body?.event, raw: body, correlationId: corrId, is_voice: isVoice },
-    user_id: userId,
-  }).select('id').single();
-  mark("store_inbound_end");
-
-  if (insertError) {
-    console.error(`[${corrId}] Error storing message:`, insertError);
+  let inboundMsg: { id: string } | null = null;
+  if (isRetry && wahaMessageId) {
+    const { data: existingInbound } = await supabase
+      .from("conversations")
+      .select("id")
+      .eq("user_id", userId)
+      .eq("phone_number", phoneNumber)
+      .eq("direction", "inbound")
+      .contains("metadata", { wsenderMessageId: wahaMessageId })
+      .limit(1)
+      .maybeSingle();
+    inboundMsg = existingInbound || null;
   }
+
+  if (!inboundMsg) {
+    const { data: insertedMsg, error: insertError } = await supabase.from("conversations").insert({
+      phone_number: phoneNumber,
+      message: isVoice ? "🎤 [Voice Note: Transcribing...]" : messageText,
+      direction: "inbound",
+      message_type: messageType,
+      metadata: { senderName, event: body?.event, raw: body, correlationId: corrId, is_voice: isVoice, wsenderMessageId: wahaMessageId },
+      user_id: userId,
+    }).select('id').single();
+    if (insertError) {
+      console.error(`[${corrId}] Error storing message:`, insertError);
+    }
+    inboundMsg = insertedMsg || null;
+  }
+  mark("store_inbound_end");
 
   // Voice recognition / Speech-to-Text handler
   if (isVoice) {
@@ -228,6 +248,24 @@ async function processMessage(
       await sendWhatsApp(supabaseUrl, supabaseServiceKey, phoneNumber, apologyText, null, sessionApiKey);
       return;
     }
+  }
+
+  // 1a. Check Ignored / Muted Contacts (Suppliers, Accountants, Staff) BEFORE any media or AI reply
+  const normalizedPhone = normalizeContactKey(phoneNumber);
+  const { data: ignoredSetting } = await supabase
+    .from("settings")
+    .select("value")
+    .eq("key", "ignored_contacts")
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  const ignoredNumbers: string[] = Array.isArray(ignoredSetting?.value?.numbers)
+    ? ignoredSetting.value.numbers.map((n: string) => normalizeContactKey(n)).filter(Boolean)
+    : [];
+
+  if (normalizedPhone && ignoredNumbers.includes(normalizedPhone)) {
+    console.log(`[${corrId}] Phone ${phoneNumber} is in ignored_contacts list, skipping all bot replies`);
+    return;
   }
 
   // 1b. Contact billing: register this contact for the current cycle.
@@ -332,6 +370,74 @@ async function processMessage(
     return;
   }
 
+  // 3b. Check if this customer has a quotation waiting for Admin Approval (Dashboard Option B)
+  const fortyEightHoursAgo = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+  const { data: pendingQuote } = await supabase
+    .from("quotation_requests")
+    .select("id, quote_code, holding_notified")
+    .eq("user_id", userId)
+    .eq("phone_number", phoneNumber)
+    .eq("status", "pending_approval")
+    .gte("created_at", fortyEightHoursAgo)
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (pendingQuote) {
+    console.log(`[${corrId}] Customer ${phoneNumber} has pending quote ${pendingQuote.quote_code} awaiting admin approval; pausing AI`);
+    if (!pendingQuote.holding_notified) {
+      const holdReply = "Thank you Sir / Madam! Our team is preparing your exact quotation and will send it to you shortly. 🙏";
+      await supabase.from("conversations").insert({
+        phone_number: phoneNumber,
+        message: holdReply,
+        direction: "outbound",
+        message_type: "text",
+        metadata: { type: "quote_pending_hold", quote_code: pendingQuote.quote_code, correlationId: corrId },
+        user_id: userId,
+      });
+      await sendWhatsApp(supabaseUrl, supabaseServiceKey, phoneNumber, holdReply, null, sessionApiKey);
+      await supabase
+        .from("quotation_requests")
+        .update({ holding_notified: true })
+        .eq("id", pendingQuote.id);
+    }
+    return;
+  }
+
+  // 3c. Ad-Trigger / Service-Intent Filter: only engage new/inactive chats if message matches allowed keywords
+  const { data: adTriggerSetting } = await supabase
+    .from("settings")
+    .select("value")
+    .eq("key", "ad_triggers")
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  if (adTriggerSetting?.value?.enabled) {
+    const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const { count: recentOutboundCount } = await supabase
+      .from("conversations")
+      .select("id", { count: "exact", head: true })
+      .eq("user_id", userId)
+      .eq("phone_number", phoneNumber)
+      .eq("direction", "outbound")
+      .gte("created_at", twentyFourHoursAgo);
+
+    const hasActiveRecentChat = (recentOutboundCount || 0) > 0;
+    if (!hasActiveRecentChat) {
+      const keywords: string[] = Array.isArray(adTriggerSetting.value.keywords)
+        ? adTriggerSetting.value.keywords.map((k: string) => String(k).toLowerCase().trim()).filter(Boolean)
+        : [];
+      const lowerText = String(messageText || "").toLowerCase().trim();
+      const isMenuSelection = /^[1-4]\.?$/.test(lowerText);
+      const matchesKeyword = keywords.length === 0 || keywords.some((kw) => lowerText.includes(kw));
+
+      if (!isMenuSelection && !matchesKeyword) {
+        console.log(`[${corrId}] Message from ${phoneNumber} did not match ad_triggers keywords and has no active 24h chat; skipping bot reply`);
+        return;
+      }
+    }
+  }
+
   // 4. Check if first message (for welcome message flow)
   const { count: convoCount } = await supabase
     .from("conversations")
@@ -346,13 +452,15 @@ async function processMessage(
     if (sent) return;
   }
 
-  // 5. Get conversation history
+  // 5. Get recent conversation history (strictly last 24 hours so stale evening/after-hours chats never confuse daytime replies)
   mark("history_start");
+  const historyCutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
   const { data: conversationHistory } = await supabase
     .from("conversations")
     .select("message, direction, created_at")
     .eq("phone_number", phoneNumber)
     .eq("user_id", userId)
+    .gte("created_at", historyCutoff)
     .order("created_at", { ascending: false })
     .limit(10);
   mark("history_end");
@@ -394,7 +502,7 @@ async function processMessage(
   const aiData = await aiResponse.json();
 
   if (!aiResponse.ok) {
-    // Handle limit/paused fallback messages
+    // Handle limit/paused/credits-exhausted fallback messages
     if ((aiResponse.status === 429 || aiResponse.status === 403) && aiData.response) {
       console.log(`[${corrId}] AI limit/paused (${aiResponse.status}), sending fallback`);
       await supabase.from("conversations").insert({
@@ -411,8 +519,13 @@ async function processMessage(
       return;
     }
 
-    console.error(`[${corrId}] AI chat error:`, JSON.stringify(aiData));
-    throw new Error("AI processing failed");
+    if (aiResponse.status === 402) {
+      console.error(`[${corrId}] AI credits exhausted (402):`, JSON.stringify(aiData));
+      throw new Error("AI credits exhausted (402) - recharge required");
+    }
+
+    console.error(`[${corrId}] AI chat error (${aiResponse.status}):`, JSON.stringify(aiData));
+    throw new Error(`AI processing failed (${aiResponse.status})`);
   }
 
   const replyMessage = aiData.response;

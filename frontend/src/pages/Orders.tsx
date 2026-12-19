@@ -410,7 +410,7 @@ export default function Orders() {
             <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
           </div>
         ) : viewMode === "detailing_calendar" ? (
-          <DetailingCalendar orders={filteredOrders} />
+          <DetailingCalendar orders={filteredOrders} onBookingAdded={fetchOrders} />
         ) : filteredOrders.length === 0 ? (
           <Card>
             <CardContent className="text-center py-12">
@@ -429,21 +429,18 @@ export default function Orders() {
             {sortedDates.map((dateKey) => {
               const dayBookings = bookingsByDate[dateKey] || [];
               const bookingCount = dayBookings.length;
+              const hasDetailing = dayBookings.some((b) =>
+                (b.custom_fields?.service_category || "").toLowerCase().includes("detail")
+              );
               let densityBadge = (
                 <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-200">
                   Available Slots
                 </Badge>
               );
-              if (bookingCount >= 4) {
+              if (hasDetailing || bookingCount >= 1) {
                 densityBadge = (
                   <Badge variant="outline" className="bg-red-50 text-red-700 border-red-200">
-                    Fully Booked
-                  </Badge>
-                );
-              } else if (bookingCount >= 2) {
-                densityBadge = (
-                  <Badge variant="outline" className="bg-amber-50 text-amber-700 border-amber-200">
-                    Busy Schedule
+                    Fully Booked (Max 1/Day)
                   </Badge>
                 );
               }

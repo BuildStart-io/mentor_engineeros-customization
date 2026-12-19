@@ -20,6 +20,7 @@ import {
   MoreHorizontal,
   Target,
   CalendarCheck,
+  FileCheck2,
   Lock
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -29,6 +30,7 @@ import { useEffectivePlan } from "@/hooks/useEffectivePlan";
 
 const allBusinessNavItems = [
   { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard, permission: null },
+  { href: "/dashboard/quotes", label: "Pending Quotes", icon: FileCheck2, permission: "orders" },
   { href: "/dashboard/conversations", label: "Chats", icon: MessageSquare, permission: "conversations" },
   { href: "/dashboard/leads", label: "Leads", icon: Target, permission: "leads" },
   { href: "/dashboard/products", label: "Products", icon: Package, permission: "products" },
