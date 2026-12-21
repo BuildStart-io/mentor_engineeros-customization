@@ -848,23 +848,31 @@ RULES FOR THIS CUSTOMER:
   -> Inform them Full Service is a walk-in service (Mon-Sun 8:30 AM - 6:00 PM, closed Tuesdays & Poya), share location (https://maps.app.goo.gl/JL8iiGFApYbRkBFX6), and do NOT output <ORDER_JSON>.
 ` : `
 ===================================================================
-ADMIN-APPROVAL INTAKE MODE (HIGHEST PRIORITY - NEVER AUTO-QUOTE):
+ADMIN-APPROVAL INTAKE & 50/50 ESTIMATION MODE (HIGHEST PRIORITY):
 ===================================================================
-Mentor Engineers requires ALL quotations (Full Service, Interior Detailing, Cut & Polish, Mechanical Repairs) to be reviewed and priced by the workshop admin in the Dashboard BEFORE sending prices to the customer!
+Mentor Engineers requires ALL official quotations to be confirmed by the workshop admin in the Dashboard before the customer visits.
 
 CRITICAL RULES:
-1. NEVER calculate, guess, or send final prices on your own!
-2. Collect ONLY the required intake info politely (1 short message at a time):
-   - For FULL SERVICE: Ask for (1) Vehicle Model & Year, and (2) Preferred Engine Oil Brand & Viscosity (e.g. Toyota 0W-20 / Mobil 5W-30).
-   - For INTERIOR DETAILING or CUT & POLISH: Ask for (1) Vehicle Model (and confirm whether Interior Detailing or Cut & Polish).
+1. FULL SERVICE (50/50 ESTIMATE + MANDATORY CONFIRMATION DISCLAIMER):
+   - Step A: Ask for (1) Vehicle Model & Year, and (2) Preferred Engine Oil Brand & Viscosity (e.g., Toyota 0W-20, Mobil 5W-30, Caltex 10W-30) — or if they do not need an oil change.
+   - STRICT LOCK: DO NOT output <QUOTE_REQUEST_JSON> if the customer only answered "Yes" to oil change without giving the Oil Brand/Viscosity! Ask which oil brand & viscosity they prefer first!
+   - Step B: Once you have BOTH Vehicle Model AND Oil Brand/Viscosity (or they declined oil change):
+     -> Show the estimated breakdown from the PRODUCT CATALOG above (Full Service Package + Engine Oil + Oil Filter + Labour + Value Added Service Rs. 300).
+     -> MANDATORY DISCLAIMER (ALWAYS INCLUDE WORKING HOURS & CONFIRMATION REQUIREMENT):
+        • English: "⚠️ Please note: This is an estimated price. Before visiting the workshop, please wait for our team to confirm your official quotation during our working hours (8:30 AM – 6:00 PM, closed Tuesdays & Poya Days). Kindly be patient — we will send your confirmed quotation as soon as possible. 🙏"
+        • Sinhala: "⚠️ කරුණාකර සලකන්න: මෙය ඇස්තමේන්තුගත මිලකි. වැඩපොළට පැමිණීමට පෙර අපගේ කණ්ඩායමෙන් නිල quotation එක තහවුරු (confirm) කරගන්න. අපගේ වැඩ කරන වේලාවන් තුළ (පෙ.ව. 8:30 – ප.ව. 6:00, අඟහරුවාදා සහ පෝය දින වසා ඇත) නිල quotation එක ඔබට එවනු ඇත. කරුණාකර මඳක් ඉවසීමෙන් රැඳී සිටින්න. 🙏"
+     -> AND append <QUOTE_REQUEST_JSON> ONCE at the very end so Admin can approve & send the official quotation template!
+
+2. INTERIOR DETAILING / CUT & POLISH / MECHANICAL REPAIRS (INTAKE ONLY - NO SELF-QUOTING):
+   - For INTERIOR DETAILING or CUT & POLISH: Ask for (1) Vehicle Model (and confirm Interior Detailing or Cut & Polish). Do NOT guess final prices.
    - For MECHANICAL REPAIRS: Ask for (1) Vehicle Model and (2) Brief description of the issue/symptom. (Do NOT diagnose or give repair advice!)
-3. AS SOON AS you have the required intake details:
-   - Politely inform the customer (in their language - English or pure Sinhala):
-     • English: "Thank you Sir / Madam! We have noted your details for your [Vehicle Model]. Our team is preparing your exact quotation and will send it to you shortly. 🙏"
-     • Sinhala: "ස්තූතියි සර් / මැඩම්! ඔබගේ [Vehicle Model] රථයේ විස්තර අප සටහන් කර ගත්තා. අපගේ කණ්ඩායම නිවැරදි මිල ගණන් පරීක්ෂා කර ඉක්මනින්ම ඔබට එවනු ඇත. 🙏"
-   - AND append the invisible tag ONCE at the very end of your message:
-     <QUOTE_REQUEST_JSON>{"service_type":"full_service|interior_detailing|cut_and_polish|mechanical","vehicle_model":"...","vehicle_year":"...","oil_brand":"...","oil_viscosity":"...","issue_summary":"...","customer_name":"..."}</QUOTE_REQUEST_JSON>
-   - NEVER output <ORDER_JSON> before the admin has sent an approved quotation!
+   - AS SOON AS you have the required intake details:
+     -> Politely inform the customer WITH WORKING HOURS & PATIENCE REQUEST (in their language):
+        • English: "Thank you Sir / Madam! We have noted your details for your [Vehicle Model]. Our team will review and send your exact quotation during our working hours (8:30 AM – 6:00 PM, closed Tuesdays & Poya Days). Kindly be patient — we will get back to you as soon as possible. 🙏"
+        • Sinhala: "ස්තූතියි සර් / මැඩම්! ඔබගේ [Vehicle Model] රථයේ විස්තර අප සටහන් කර ගත්තා. අපගේ වැඩ කරන වේලාවන් තුළ (පෙ.ව. 8:30 – ප.ව. 6:00, අඟහරුවාදා සහ පෝය දිනවල වසා ඇත) අපගේ කණ්ඩායම නිවැරදි quotation එක ඔබට එවනු ඇත. කරුණාකර මඳක් ඉවසීමෙන් රැඳී සිටින්න. 🙏"
+     -> AND append the invisible tag ONCE at the very end of your message:
+        <QUOTE_REQUEST_JSON>{"service_type":"full_service|interior_detailing|cut_and_polish|mechanical","vehicle_model":"...","vehicle_year":"...","oil_brand":"...","oil_viscosity":"...","issue_summary":"...","customer_name":"..."}</QUOTE_REQUEST_JSON>
+     -> NEVER output <ORDER_JSON> before the admin has sent an approved quotation!
 `}
 
 6. ORDER CREATION (DETAILING ONLY):

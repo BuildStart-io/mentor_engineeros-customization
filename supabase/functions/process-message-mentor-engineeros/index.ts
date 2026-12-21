@@ -370,38 +370,59 @@ async function processMessage(
     return;
   }
 
-  // 3b. Check if this customer has a quotation waiting for Admin Approval (Dashboard Option B)
-  const fortyEightHoursAgo = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+  // 3b. Check if this customer has a recent quotation waiting for Admin Approval (Dashboard Option B)
+  // Pause window is 4 hours (not 48h) so an unapproved quote from yesterday never freezes the bot the next day.
+  const fourHoursAgo = new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString();
   const { data: pendingQuote } = await supabase
     .from("quotation_requests")
-    .select("id, quote_code, holding_notified")
+    .select("id, quote_code, service_type, oil_brand, oil_viscosity, holding_notified")
     .eq("user_id", userId)
     .eq("phone_number", phoneNumber)
     .eq("status", "pending_approval")
-    .gte("created_at", fortyEightHoursAgo)
+    .gte("created_at", fourHoursAgo)
     .order("created_at", { ascending: false })
     .limit(1)
     .maybeSingle();
 
   if (pendingQuote) {
-    console.log(`[${corrId}] Customer ${phoneNumber} has pending quote ${pendingQuote.quote_code} awaiting admin approval; pausing AI`);
-    if (!pendingQuote.holding_notified) {
-      const holdReply = "Thank you Sir / Madam! Our team is preparing your exact quotation and will send it to you shortly. 🙏";
-      await supabase.from("conversations").insert({
-        phone_number: phoneNumber,
-        message: holdReply,
-        direction: "outbound",
-        message_type: "text",
-        metadata: { type: "quote_pending_hold", quote_code: pendingQuote.quote_code, correlationId: corrId },
-        user_id: userId,
-      });
-      await sendWhatsApp(supabaseUrl, supabaseServiceKey, phoneNumber, holdReply, null, sessionApiKey);
+    const lowerMsg = String(messageText || "").toLowerCase();
+    // Allow through if customer asks about a DIFFERENT service (e.g., pending full_service, now asking interior/cut & polish)
+    const askingDetailing = /\b(interior|detailing|cut\s*&?\s*polish|polish)\b/i.test(lowerMsg);
+    const askingFullService = /\b(full\s*service|oil\s*change|engine\s*oil)\b/i.test(lowerMsg);
+    const isDifferentService =
+      (pendingQuote.service_type === "full_service" && askingDetailing) ||
+      ((pendingQuote.service_type === "interior_detailing" || pendingQuote.service_type === "cut_and_polish") && askingFullService);
+
+    // If full_service quote was missing oil details and customer just sent viscosity/brand, attach it to the pending quote
+    const looksLikeOilInfo = /\b(0w|5w|10w|15w|20w|mobil|toyota|caltex|motul|liqui|totachi|castrol|shell)\b/i.test(lowerMsg);
+    if (pendingQuote.service_type === "full_service" && !pendingQuote.oil_brand && !pendingQuote.oil_viscosity && looksLikeOilInfo) {
       await supabase
         .from("quotation_requests")
-        .update({ holding_notified: true })
+        .update({ oil_viscosity: String(messageText || "").trim() })
         .eq("id", pendingQuote.id);
+      console.log(`[${corrId}] Attached follow-up oil info to pending quote ${pendingQuote.quote_code}`);
     }
-    return;
+
+    if (!isDifferentService) {
+      console.log(`[${corrId}] Customer ${phoneNumber} has pending quote ${pendingQuote.quote_code} awaiting admin approval; pausing AI`);
+      if (!pendingQuote.holding_notified) {
+        const holdReply = "Thank you Sir / Madam! Our team is preparing your exact quotation and will send it during our working hours (8:30 AM – 6:00 PM, closed Tuesdays & Poya Days). Kindly be patient — we will get back to you as soon as possible. 🙏";
+        await supabase.from("conversations").insert({
+          phone_number: phoneNumber,
+          message: holdReply,
+          direction: "outbound",
+          message_type: "text",
+          metadata: { type: "quote_pending_hold", quote_code: pendingQuote.quote_code, correlationId: corrId },
+          user_id: userId,
+        });
+        await sendWhatsApp(supabaseUrl, supabaseServiceKey, phoneNumber, holdReply, null, sessionApiKey);
+        await supabase
+          .from("quotation_requests")
+          .update({ holding_notified: true })
+          .eq("id", pendingQuote.id);
+      }
+      return;
+    }
   }
 
   // 3c. Ad-Trigger / Service-Intent Filter: only engage new/inactive chats if message matches allowed keywords
